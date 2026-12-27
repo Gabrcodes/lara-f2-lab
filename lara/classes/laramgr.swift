@@ -93,6 +93,7 @@ final class laramgr: ObservableObject {
     @Published var showLogs: Bool = false
     @Published var appInBackground: Bool = false
     @Published var profileReady: Bool = false
+    var uatLabDone: Bool = false
     
     var sbProc: RemoteCall?
     var ytProc: RemoteCall?
@@ -203,6 +204,7 @@ final class laramgr: ObservableObject {
                     globallogger.log(String(format: "(ds) kernel_base:  0x%llx", self.kernbase))
                     globallogger.log(String(format: "(ds) kernel_slide: 0x%llx", self.kernslide))
                     globallogger.divider()
+                    self.startUATLabIfNeeded()
                 } else {
                     self.dsfailed = true
                     if self.dsstatus.isEmpty {
@@ -232,6 +234,150 @@ final class laramgr: ObservableObject {
         }
     }
     
+    private func uatSysctl(_ name: String) -> String {
+        var len = 0
+        guard sysctlbyname(name, nil, &len, nil, 0) == 0, len > 0 else { return "?" }
+        var buf = [CChar](repeating: 0, count: len + 1)
+        guard sysctlbyname(name, &buf, &len, nil, 0) == 0 else { return "?" }
+        return String(cString: buf)
+    }
+
+    private func startUATLabIfNeeded() {
+        guard !uatLabDone else { return }
+        uatLabDone = true
+        let machine = uatSysctl("hw.machine")
+        let build = uatSysctl("kern.osversion")
+        guard machine == "iPhone17,4" && build == "24A437" else {
+            logmsg("(lab) skipped on \(machine) / \(build)")
+            return
+        }
+        guard let docs = NSSearchPathForDirectoriesInDomains(.documentDirectory, .userDomainMask, true).first else { return }
+        let slide = kernslide
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            self?.runUATLab(docs: docs, slide: slide)
+        }
+    }
+
+    private func runUATLab(docs: String, slide: UInt64) {
+        let logAddr: UInt64 = 0xfffffff00b837778 &+ slide
+        let modeAddr: UInt64 = 0xfffffff00b837770 &+ slide
+        let hPtrAddr: UInt64 = 0xfffffff00b7942d0 &+ slide
+        let reportPath = (docs as NSString).appendingPathComponent("uat-lab-report.txt")
+        var rep = ""
+        func emit(_ s: String) { rep += s + "\n" }
+
+        let old = ds_kread8(logAddr)
+        let mode = ds_kread64(modeAddr)
+        ds_kwrite8(logAddr, old | 3)
+        let nowByte = ds_kread8(logAddr)
+        emit("UAT_LAB START \(Date())")
+        emit(String(format: "SLIDE 0x%llx LOG_BYTE 0x%llx old=0x%02x new=0x%02x mode=0x%llx", slide, logAddr, UInt32(old), UInt32(nowByte), mode))
+
+        let hp = ds_kread64(hPtrAddr)
+        let hvalid = hp >= 0xffffffe000000000
+        emit(String(format: "H_PTR_GLOBAL 0x%llx -> 0x%llx valid=%ld", hPtrAddr, hp, hvalid ? 1 : 0))
+
+        func dumpH(_ tag: String) {
+            guard hvalid else { return }
+            let h0 = ds_kread64(hp)
+            let h8 = ds_kread64(hp + 8)
+            let h10 = ds_kread64(hp + 0x10)
+            let c18 = ds_kread32(hp + 0x18)
+            let c1c = ds_kread32(hp + 0x1c)
+            let b638 = ds_kread8(hp + 0x638)
+            let b639 = ds_kread8(hp + 0x639)
+            let b63a = ds_kread8(hp + 0x63a)
+            let b648 = ds_kread8(hp + 0x648)
+            emit(String(format: "H_DUMP %@ magic0=0x%016llx magic8=0x%016llx dek10=0x%016llx ctx18=0x%08x f1c=0x%08x b638=0x%02x b639=0x%02x b63a=0x%02x b648=0x%02x", tag, h0, h8, h10, c18, c1c, UInt32(b638), UInt32(b639), UInt32(b63a), UInt32(b648)))
+        }
+        func dumpSlots(_ tag: String) {
+            guard hvalid else { return }
+            var parts: [String] = []
+            for i in 0..<65 {
+                let base = hp + 0x20 + UInt64(24 * i)
+                let st = ds_kread32(base)
+                let s = ds_kread64(base + 8)
+                let l = ds_kread64(base + 16)
+                parts.append(String(format: "%ld:%08x:%llx:%llx", i, st, s, l))
+            }
+            emit("H_SLOTS " + tag + " " + parts.joined(separator: " "))
+        }
+
+        dumpH("start")
+        dumpSlots("start")
+
+        let shared = UATLabSharedBox()
+        let doneSem = DispatchSemaphore(value: 0)
+        let t0 = Date()
+        if hvalid {
+            DispatchQueue.global(qos: .userInitiated).async {
+                var lastSig = ""
+                var lastEmit = Date.distantPast
+                var lines: [String] = []
+                var samples = 0
+                var transitions = 0
+                while true {
+                    shared.lock.lock()
+                    let stop = shared.stop
+                    shared.lock.unlock()
+                    if stop { break }
+                    let dek = ds_kread64(hp + 0x10)
+                    let ctx = ds_kread32(hp + 0x18)
+                    let f1c = ds_kread32(hp + 0x1c)
+                    let b638 = ds_kread8(hp + 0x638)
+                    let b639 = ds_kread8(hp + 0x639)
+                    let b648 = ds_kread8(hp + 0x648)
+                    let s9 = ds_kread32(hp + 0x20 + 24 * 9)
+                    let s10 = ds_kread32(hp + 0x20 + 24 * 10)
+                    let s11 = ds_kread32(hp + 0x20 + 24 * 11)
+                    let s64 = ds_kread32(hp + 0x20 + 24 * 64)
+                    let now = Date()
+                    let sig = String(format: "%016llx|%08x|%08x|%02x|%02x|%02x|%08x|%08x|%08x|%08x", dek, ctx, f1c, UInt32(b638), UInt32(b639), UInt32(b648), s9, s10, s11, s64)
+                    samples += 1
+                    if sig != lastSig || now.timeIntervalSince(lastEmit) >= 0.5 {
+                        let t = Int(now.timeIntervalSince(t0) * 1000.0)
+                        lines.append(String(format: "H_SAMPLE t=%ldms dek10=%016llx ctx18=%08x f1c=%08x b638=%02x b639=%02x b648=%02x s9=%08x s10=%08x s11=%08x s64=%08x", t, dek, ctx, f1c, UInt32(b638), UInt32(b639), UInt32(b648), s9, s10, s11, s64))
+                        if sig != lastSig && !lastSig.isEmpty { transitions += 1 }
+                        lastSig = sig
+                        lastEmit = now
+                    }
+                    usleep(8000)
+                }
+                shared.lock.lock()
+                shared.lines = lines
+                shared.samples = samples
+                shared.transitions = transitions
+                shared.lock.unlock()
+                doneSem.signal()
+            }
+        }
+
+        let rc = UATRunTriggerHarness(docs)
+        shared.lock.lock()
+        shared.stop = true
+        shared.lock.unlock()
+        if hvalid { doneSem.wait() }
+        dumpH("end")
+        dumpSlots("end")
+        shared.lock.lock()
+        let lines = shared.lines
+        let samples = shared.samples
+        let transitions = shared.transitions
+        shared.lock.unlock()
+        let finalByte = ds_kread8(logAddr)
+        emit(String(format: "TRIGGER_RC %d", rc))
+        emit(String(format: "SAMPLER samples=%ld transitions=%ld lines=%ld finalLogByte=0x%02x", samples, transitions, lines.count, UInt32(finalByte)))
+        let full = rep + "H_SAMPLES_BEGIN\n" + lines.joined(separator: "\n") + "\nH_SAMPLES_END\n"
+        try? full.write(toFile: reportPath, atomically: true, encoding: .utf8)
+        let head = rep.components(separatedBy: "\n").filter { !$0.isEmpty }.joined(separator: " | ")
+        let preview = lines.prefix(4).joined(separator: " | ")
+        DispatchQueue.main.async { [weak self] in
+            self?.logmsg("(lab) report written: Documents/uat-lab-report.txt (\(full.utf8.count) bytes)")
+            self?.logmsg("(lab) " + head)
+            self?.logmsg("(lab) " + preview)
+        }
+    }
+
     func cancelRun() {
         guard dsrunning else { return }
         ds_request_cancel()
@@ -1191,4 +1337,12 @@ final class laramgr: ObservableObject {
         }
     }
     #endif
+}
+
+final class UATLabSharedBox {
+    let lock = NSLock()
+    var stop = false
+    var lines: [String] = []
+    var samples = 0
+    var transitions = 0
 }
