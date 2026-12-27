@@ -270,7 +270,7 @@ final class laramgr: ObservableObject {
         let mode = ds_kread64(modeAddr)
         ds_kwrite8(logAddr, old | 3)
         let nowByte = ds_kread8(logAddr)
-        emit("UAT_LAB START \(Date())")
+        emit("UAT_LAB_V2 START \(Date())")
         emit(String(format: "SLIDE 0x%llx LOG_BYTE 0x%llx old=0x%02x new=0x%02x mode=0x%llx", slide, logAddr, UInt32(old), UInt32(nowByte), mode))
 
         let hp = ds_kread64(hPtrAddr)
@@ -290,25 +290,68 @@ final class laramgr: ObservableObject {
             let b648 = ds_kread8(hp + 0x648)
             emit(String(format: "H_DUMP %@ magic0=0x%016llx magic8=0x%016llx dek10=0x%016llx ctx18=0x%08x f1c=0x%08x b638=0x%02x b639=0x%02x b63a=0x%02x b648=0x%02x", tag, h0, h8, h10, c18, c1c, UInt32(b638), UInt32(b639), UInt32(b63a), UInt32(b648)))
         }
-        func dumpSlots(_ tag: String) {
+        let pageLen = 0x4000
+        let pageWords = pageLen / 8
+        var pageStart = [UInt64](repeating: 0, count: pageWords)
+        var pageEnd = [UInt64](repeating: 0, count: pageWords)
+        func readPage(_ dst: inout [UInt64]) {
             guard hvalid else { return }
-            var parts: [String] = []
-            for i in 0..<65 {
-                let base = hp + 0x20 + UInt64(24 * i)
-                let st = ds_kread32(base)
-                let s = ds_kread64(base + 8)
-                let l = ds_kread64(base + 16)
-                parts.append(String(format: "%ld:%08x:%llx:%llx", i, st, s, l))
+            for i in 0..<pageWords { dst[i] = ds_kread64(hp + UInt64(i * 8)) }
+        }
+        func fnvPage(_ words: [UInt64]) -> UInt64 {
+            var h: UInt64 = 0xcbf29ce484222325
+            for w in words {
+                var x = w
+                for _ in 0..<8 {
+                    h = (h ^ (x & 0xff)) &* 0x100000001b3
+                    x >>= 8
+                }
             }
-            emit("H_SLOTS " + tag + " " + parts.joined(separator: " "))
+            return h
+        }
+        func nzList(_ words: [UInt64], _ limit: Int = 48) -> String {
+            var n = 0
+            var parts: [String] = []
+            for (i, w) in words.enumerated() where w != 0 {
+                n += 1
+                if parts.count < limit { parts.append(String(format: "0x%llx=0x%016llx", i * 8, w)) }
+            }
+            return "nz=\(n) " + parts.joined(separator: " ")
         }
 
         dumpH("start")
-        dumpSlots("start")
+        readPage(&pageStart)
+        emit(String(format: "H_PAGE_START len=0x%x fnv=0x%016llx ", pageLen, fnvPage(pageStart)) + (hvalid ? nzList(pageStart) : "nz=invalid"))
+
+        var lockTok: Int32 = 0
+        var dispTok: Int32 = 0
+        let lockReg = notify_register_check("com.apple.springboard.lockstate", &lockTok)
+        let dispReg = notify_register_check("com.apple.iokit.hid.displayStatus", &dispTok)
+        emit("LOCK_NOTIFY lockReg=\(lockReg) dispReg=\(dispReg)")
+        func notifyState(_ tok: Int32, _ reg: UInt32) -> Int64 {
+            guard reg == 0 else { return -1 }
+            var s: UInt64 = 0
+            if notify_get_state(tok, &s) != 0 { return -1 }
+            return Int64(s)
+        }
 
         let shared = UATLabSharedBox()
         let doneSem = DispatchSemaphore(value: 0)
         let t0 = Date()
+
+        let nc = NotificationCenter.default
+        let obsResign = nc.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { _ in
+            shared.lock.lock()
+            shared.fg = 0
+            shared.lock.unlock()
+        }
+        let obsActive = nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in
+            shared.lock.lock()
+            if shared.fg == 0 { shared.activeCount += 1 }
+            shared.fg = 1
+            shared.lock.unlock()
+        }
+
         if hvalid {
             DispatchQueue.global(qos: .userInitiated).async {
                 var lastSig = ""
@@ -316,30 +359,62 @@ final class laramgr: ObservableObject {
                 var lines: [String] = []
                 var samples = 0
                 var transitions = 0
+                var scans = 0
+                var lastSlotDigest: UInt64 = 0
+                var haveSlotDigest = false
                 while true {
                     shared.lock.lock()
                     let stop = shared.stop
+                    let phase = shared.phase
+                    let fg = shared.fg
                     shared.lock.unlock()
                     if stop { break }
-                    let dek = ds_kread64(hp + 0x10)
-                    let ctx = ds_kread32(hp + 0x18)
-                    let f1c = ds_kread32(hp + 0x1c)
-                    let b638 = ds_kread8(hp + 0x638)
-                    let b639 = ds_kread8(hp + 0x639)
-                    let b648 = ds_kread8(hp + 0x648)
+                    let w0 = ds_kread64(hp)
+                    let w8 = ds_kread64(hp + 8)
+                    let w10 = ds_kread64(hp + 0x10)
+                    let d18 = ds_kread32(hp + 0x18)
+                    let d1c = ds_kread32(hp + 0x1c)
+                    let w20 = ds_kread64(hp + 0x20)
+                    let w28 = ds_kread64(hp + 0x28)
+                    let w630 = ds_kread64(hp + 0x630)
+                    let w638 = ds_kread64(hp + 0x638)
+                    let d640 = ds_kread32(hp + 0x640)
+                    let w648 = ds_kread64(hp + 0x648)
                     let s9 = ds_kread32(hp + 0x20 + 24 * 9)
                     let s10 = ds_kread32(hp + 0x20 + 24 * 10)
                     let s11 = ds_kread32(hp + 0x20 + 24 * 11)
                     let s64 = ds_kread32(hp + 0x20 + 24 * 64)
+                    let lk = notifyState(lockTok, lockReg)
+                    let dsp = notifyState(dispTok, dispReg)
                     let now = Date()
-                    let sig = String(format: "%016llx|%08x|%08x|%02x|%02x|%02x|%08x|%08x|%08x|%08x", dek, ctx, f1c, UInt32(b638), UInt32(b639), UInt32(b648), s9, s10, s11, s64)
+                    let sig = String(format: "%016llx|%016llx|%016llx|%08x|%08x|%016llx|%016llx|%016llx|%016llx|%08x|%016llx|%08x|%08x|%08x|%08x", w0, w8, w10, d18, d1c, w20, w28, w630, w638, d640, w648, s9, s10, s11, s64) + "|\(phase)|\(fg)|\(lk)|\(dsp)"
                     samples += 1
                     if sig != lastSig || now.timeIntervalSince(lastEmit) >= 0.5 {
                         let t = Int(now.timeIntervalSince(t0) * 1000.0)
-                        lines.append(String(format: "H_SAMPLE t=%ldms dek10=%016llx ctx18=%08x f1c=%08x b638=%02x b639=%02x b648=%02x s9=%08x s10=%08x s11=%08x s64=%08x", t, dek, ctx, f1c, UInt32(b638), UInt32(b639), UInt32(b648), s9, s10, s11, s64))
+                        lines.append(String(format: "H_SAMPLE t=%ldms ph=%@ fg=%ld lk=%ld ds=%ld w0=%016llx w8=%016llx dek10=%016llx ctx18=%08x f1c=%08x w20=%016llx w28=%016llx w630=%016llx w638=%016llx d640=%08x w648=%016llx s9=%08x s10=%08x s11=%08x s64=%08x", t, phase, fg, lk, dsp, w0, w8, w10, d18, d1c, w20, w28, w630, w638, d640, w648, s9, s10, s11, s64))
                         if sig != lastSig && !lastSig.isEmpty { transitions += 1 }
                         lastSig = sig
                         lastEmit = now
+                    }
+                    if samples % 48 == 0 {
+                        var dig: UInt64 = 0xcbf29ce484222325
+                        var nz = 0
+                        var nzParts: [String] = []
+                        for i in 0..<65 {
+                            let st = ds_kread32(hp + 0x20 + UInt64(24 * i))
+                            if st != 0 {
+                                nz += 1
+                                if nzParts.count < 8 { nzParts.append(String(format: "%ld=%08x", i, st)) }
+                            }
+                            dig = (dig ^ UInt64(st)) &* 0x100000001b3
+                        }
+                        scans += 1
+                        if !haveSlotDigest || dig != lastSlotDigest || nz > 0 {
+                            let t = Int(Date().timeIntervalSince(t0) * 1000.0)
+                            lines.append(String(format: "H_SLOTSCAN t=%ldms ph=%@ digest=0x%016llx nz=%ld %@", t, phase, dig, nz, nzParts.joined(separator: " ")))
+                        }
+                        lastSlotDigest = dig
+                        haveSlotDigest = true
                     }
                     usleep(8000)
                 }
@@ -347,34 +422,98 @@ final class laramgr: ObservableObject {
                 shared.lines = lines
                 shared.samples = samples
                 shared.transitions = transitions
+                shared.scans = scans
                 shared.lock.unlock()
                 doneSem.signal()
             }
         }
 
-        let rc = UATRunTriggerHarness(docs)
         shared.lock.lock()
+        shared.phase = "storm"
+        shared.lock.unlock()
+        let rc = UATRunTriggerHarness(docs)
+        emit(String(format: "STORM_DONE rc=%d t=%ldms", rc, Int(Date().timeIntervalSince(t0) * 1000.0)))
+        dumpH("after_storm")
+
+        var kaStarted = false
+        if !kaenabled {
+            DispatchQueue.main.sync {
+                if !kaenabled { toggleka() }
+            }
+            kaStarted = kaenabled
+        }
+        emit("KEEPALIVE kaenabled=\(kaenabled) started=\(kaStarted)")
+
+        shared.lock.lock()
+        shared.phase = "lock_wait"
+        shared.activeCount = 0
+        shared.fg = 1
+        shared.lock.unlock()
+        DispatchQueue.main.async { [weak self] in
+            self?.dsstatus = "LAB: lock the phone now (~20-30 s), then unlock"
+            self?.logmsg("(lab) KEEPALIVE \(kaenabled): lock the phone now (~20-30 s), then unlock and return to lara")
+        }
+        let tLockStart = Date()
+        var leftForeground = false
+        var returned = false
+        while Date().timeIntervalSince(tLockStart) < 150 {
+            shared.lock.lock()
+            let fg = shared.fg
+            let ac = shared.activeCount
+            shared.lock.unlock()
+            if fg == 0 { leftForeground = true }
+            if ac > 0 && fg == 1 { returned = true; break }
+            usleep(100_000)
+        }
+        emit(String(format: "LOCK_PHASE left=%d returned=%d elapsed=%.1fs", leftForeground ? 1 : 0, returned ? 1 : 0, Date().timeIntervalSince(tLockStart)))
+        dumpH("after_lockphase")
+        if returned { usleep(4_000_000) }
+
+        shared.lock.lock()
+        shared.phase = "end"
         shared.stop = true
         shared.lock.unlock()
         if hvalid { doneSem.wait() }
+        nc.removeObserver(obsResign)
+        nc.removeObserver(obsActive)
+
+        readPage(&pageEnd)
         dumpH("end")
-        dumpSlots("end")
+        emit(String(format: "H_PAGE_END len=0x%x fnv=0x%016llx ", pageLen, fnvPage(pageEnd)) + (hvalid ? nzList(pageEnd) : "nz=invalid"))
+        if hvalid {
+            var changed = 0
+            var parts: [String] = []
+            for i in 0..<pageWords where pageStart[i] != pageEnd[i] {
+                changed += 1
+                if parts.count < 48 { parts.append(String(format: "0x%llx:0x%016llx->0x%016llx", i * 8, pageStart[i], pageEnd[i])) }
+            }
+            emit("H_PAGE_DIFF changed=\(changed) " + parts.joined(separator: " "))
+        }
+        let finalByte = ds_kread8(logAddr)
+        if old == 0 { ds_kwrite8(logAddr, old) }
+        let restored = ds_kread8(logAddr)
+        emit(String(format: "LOG_BYTE_END before=0x%02x restored=0x%02x", UInt32(finalByte), UInt32(restored)))
+        if kaStarted {
+            DispatchQueue.main.sync { if kaenabled { toggleka() } }
+        }
+        if lockReg == 0 { notify_cancel(lockTok) }
+        if dispReg == 0 { notify_cancel(dispTok) }
+
         shared.lock.lock()
         let lines = shared.lines
         let samples = shared.samples
         let transitions = shared.transitions
+        let scans = shared.scans
         shared.lock.unlock()
-        let finalByte = ds_kread8(logAddr)
         emit(String(format: "TRIGGER_RC %d", rc))
-        emit(String(format: "SAMPLER samples=%ld transitions=%ld lines=%ld finalLogByte=0x%02x", samples, transitions, lines.count, UInt32(finalByte)))
+        emit("SAMPLER samples=\(samples) transitions=\(transitions) scans=\(scans) lines=\(lines.count)")
         let full = rep + "H_SAMPLES_BEGIN\n" + lines.joined(separator: "\n") + "\nH_SAMPLES_END\n"
         try? full.write(toFile: reportPath, atomically: true, encoding: .utf8)
-        let head = rep.components(separatedBy: "\n").filter { !$0.isEmpty }.joined(separator: " | ")
-        let preview = lines.prefix(4).joined(separator: " | ")
+        let head = rep.components(separatedBy: "\n").filter { !$0.isEmpty }.prefix(12).joined(separator: " | ")
         DispatchQueue.main.async { [weak self] in
+            self?.dsstatus = "LAB v2 done: uat-lab-report.txt"
             self?.logmsg("(lab) report written: Documents/uat-lab-report.txt (\(full.utf8.count) bytes)")
             self?.logmsg("(lab) " + head)
-            self?.logmsg("(lab) " + preview)
         }
     }
 
@@ -1342,7 +1481,11 @@ final class laramgr: ObservableObject {
 final class UATLabSharedBox {
     let lock = NSLock()
     var stop = false
+    var phase = "prep"
+    var fg = 1
+    var activeCount = 0
     var lines: [String] = []
     var samples = 0
     var transitions = 0
+    var scans = 0
 }
