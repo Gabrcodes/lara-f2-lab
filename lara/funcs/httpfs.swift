@@ -16,6 +16,15 @@ final class HttpFS {
         let mode: UInt16
     }
 
+    private struct Request {
+        let method: String
+        let route: String
+        let params: [String: String]
+        let headers: [String: String]
+        let prefix: Data
+        let fd: Int32
+    }
+
     func start(port p: UInt16 = 8888) -> Bool {
         lock.lock()
         defer { lock.unlock() }
@@ -55,7 +64,7 @@ final class HttpFS {
             }
             var one: Int32 = 1
             setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
-            var tv = timeval(tv_sec: 15, tv_usec: 0)
+            var tv = timeval(tv_sec: 30, tv_usec: 0)
             setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
             setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
             Thread.detachNewThread { [weak self] in
@@ -65,74 +74,247 @@ final class HttpFS {
         }
     }
 
-    private func readRequestLine(_ fd: Int32) -> String? {
-        var buf = [UInt8](repeating: 0, count: 4096)
-        var data = Data()
+    private func readRequest(_ fd: Int32) -> Request? {
+        var buf = Data()
         let term = Data([13, 10, 13, 10])
-        while data.count < 32768 {
-            let n = read(fd, &buf, buf.count)
+        var headerEnd: Range<Data.Index>?
+        var tmp = [UInt8](repeating: 0, count: 8192)
+        while buf.count < 65536 {
+            let n = read(fd, &tmp, tmp.count)
             if n <= 0 { break }
-            data.append(buf, count: n)
-            if data.range(of: term) != nil { break }
+            buf.append(tmp, count: n)
+            if let r = buf.range(of: term) { headerEnd = r; break }
         }
-        guard !data.isEmpty else { return nil }
-        let s = String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
-        return s.components(separatedBy: CharacterSet.newlines).first
-    }
-
-    private func handle(_ fd: Int32) {
-        guard let line = readRequestLine(fd) else {
-            sendSimple(fd, status: "400 Bad Request", body: "bad request")
-            return
-        }
-        let parts = line.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: true).map(String.init)
-        guard parts.count >= 2 else {
-            sendSimple(fd, status: "400 Bad Request", body: "bad request")
-            return
-        }
+        guard let hr = headerEnd else { return nil }
+        let headData = buf.subdata(in: buf.startIndex..<hr.lowerBound)
+        let leftover = buf.subdata(in: hr.upperBound..<buf.endIndex)
+        let headStr = String(decoding: headData, as: UTF8.self)
+        let lines = headStr.components(separatedBy: "\r\n")
+        guard let first = lines.first else { return nil }
+        let parts = first.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: true).map(String.init)
+        guard parts.count >= 2 else { return nil }
         let method = parts[0].uppercased()
-        guard method == "GET" || method == "HEAD" else {
-            sendSimple(fd, status: "405 Method Not Allowed", body: "read-only server")
-            return
-        }
-        let headOnly = method == "HEAD"
         let target = parts[1]
-        let route: String
-        let query: String
+        var headers: [String: String] = [:]
+        for l in lines.dropFirst() {
+            if let c = l.firstIndex(of: ":") {
+                let k = l[..<c].trimmingCharacters(in: .whitespaces).lowercased()
+                let v = l[l.index(after: c)...].trimmingCharacters(in: .whitespaces)
+                headers[k] = v
+            }
+        }
+        var route = target
+        var query = ""
         if let qi = target.firstIndex(of: "?") {
             route = String(target[..<qi])
             query = String(target[target.index(after: qi)...])
-        } else {
-            route = target
-            query = ""
         }
         var params: [String: String] = [:]
         for kv in query.split(separator: "&") {
             let p = kv.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
-            let k = p.first?.removingPercentEncoding ?? ""
+            let k = (p.first ?? "").removingPercentEncoding ?? ""
             let v = p.count > 1 ? (p[1].removingPercentEncoding ?? "") : ""
-            params[k] = v
+            if !k.isEmpty { params[k] = v }
         }
-        let path = normalizePath(params["p"] ?? "/")
+        return Request(method: method, route: route, params: params, headers: headers, prefix: leftover, fd: fd)
+    }
 
-        switch route {
+    private func readBody(_ req: Request, maxBytes: Int) -> Data? {
+        let cl = Int(req.headers["content-length"] ?? "0") ?? 0
+        if cl < 0 || cl > maxBytes { return nil }
+        var data = Data(req.prefix.prefix(cl))
+        if data.count >= cl { return data }
+        var tmp = [UInt8](repeating: 0, count: 65536)
+        while data.count < cl {
+            let want = min(tmp.count, cl - data.count)
+            let n = read(req.fd, &tmp, want)
+            if n < 0 {
+                if errno == EINTR { continue }
+                return nil
+            }
+            if n == 0 { break }
+            data.append(tmp, count: n)
+        }
+        return data.count == cl ? data : nil
+    }
+
+    private func handle(_ fd: Int32) {
+        guard let req = readRequest(fd) else {
+            sendSimple(fd, status: "400 Bad Request", body: "bad request")
+            return
+        }
+        let method = req.method
+        guard method == "GET" || method == "HEAD" || method == "POST" || method == "PUT" else {
+            sendSimple(fd, status: "405 Method Not Allowed", body: "allowed: GET/HEAD/POST/PUT")
+            return
+        }
+        let headOnly = method == "HEAD"
+        let params = req.params
+
+        switch req.route {
         case "/", "/ls":
-            sendListing(fd, path: path, headOnly: headOnly)
+            sendListing(fd, path: normalizePath(params["p"] ?? "/"), headOnly: headOnly)
         case "/api/ls":
-            sendJSONListing(fd, path: path, headOnly: headOnly)
+            sendJSONListing(fd, path: normalizePath(params["p"] ?? "/"), headOnly: headOnly)
         case "/api/stat":
-            sendStat(fd, path: path, headOnly: headOnly)
+            sendStat(fd, path: normalizePath(params["p"] ?? "/"), headOnly: headOnly)
         case "/api/health":
-            let body = "{\"ok\":true,\"pid\":\(getpid()),\"port\":8888,\"time\":\(Int(Date().timeIntervalSince1970))}"
+            let body = "{\"ok\":true,\"pid\":\(getpid()),\"uid\":\(getuid()),\"port\":8888,\"time\":\(Int(Date().timeIntervalSince1970))}"
             send(fd, status: "200 OK", contentType: "application/json", body: Data(body.utf8), headOnly: headOnly)
         case "/dl", "/raw":
-            sendFile(fd, path: path, headOnly: headOnly)
+            sendFile(fd, path: normalizePath(params["p"] ?? "/"), headOnly: headOnly)
         case "/lab/start":
             DispatchQueue.main.async { laramgr.shared.runUATLabNow() }
-            send(fd, status: "200 OK", contentType: "application/json", body: Data("{\"ok\":true,\"note\":\"UAT lab v2 started; watch Documents/uat-lab-report.txt\"}".utf8), headOnly: headOnly)
+            sendJSON(fd, ["ok": true, "note": "UAT lab v2 started; watch Documents/uat-lab-report.txt"], headOnly: headOnly)
+        case "/term":
+            send(fd, status: "200 OK", contentType: "text/html; charset=utf-8", body: Data(termHTML().utf8), headOnly: headOnly)
+
+        case "/whoami":
+            sendJSON(fd, RootShell.shared.credInfo(), headOnly: headOnly)
+        case "/root":
+            let on = (params["on"] ?? "1") != "0"
+            if on { _ = RootShell.shared.becomeRoot() } else { _ = RootShell.shared.unroot() }
+            sendJSON(fd, RootShell.shared.credInfo(), headOnly: headOnly)
+        case "/sysinfo":
+            var uts = utsname()
+            uname(&uts)
+            var info: [String: Any] = [
+                "sysname": tupleString(uts.sysname),
+                "nodename": tupleString(uts.nodename),
+                "release": tupleString(uts.release),
+                "version": tupleString(uts.version),
+                "machine": tupleString(uts.machine),
+                "uptime": Int(ProcessInfo.processInfo.systemUptime),
+                "pid": Int(getpid()),
+                "uid": Int(getuid()),
+            ]
+            info["cred"] = RootShell.shared.credInfo()
+            sendJSON(fd, info, headOnly: headOnly)
+
+        case "/sh":
+            let rootFlag = (params["root"] ?? "1") != "0"
+            var cmd = params["c"] ?? ""
+            if cmd.isEmpty && (method == "POST" || method == "PUT") {
+                cmd = String(decoding: readBody(req, maxBytes: 1 << 20) ?? Data(), as: UTF8.self)
+            }
+            if cmd.isEmpty {
+                sendJSON(fd, ["ok": false, "error": "missing cmd (use c=... or POST body)"], headOnly: headOnly)
+                return
+            }
+            let t = max(1.0, min(600.0, Double(params["t"] ?? "30") ?? 30.0))
+            let cwd = params["d"] ?? "/"
+            let res = RootShell.shared.runStateless(cmd, timeout: t, cwd: cwd, root: rootFlag)
+            if params["raw"] == "1" {
+                let ok = (res["ok"] as? Bool) ?? false
+                let txt = (res["out"] as? String) ?? (res["error"] as? String) ?? ""
+                send(fd, status: ok ? "200 OK" : "500 Internal Server Error", contentType: "text/plain; charset=utf-8", body: Data(txt.utf8), headOnly: headOnly)
+            } else {
+                sendJSON(fd, res, headOnly: headOnly)
+            }
+        case "/sh/new":
+            let cwd = params["d"] ?? "/"
+            sendJSON(fd, RootShell.shared.newSession(cwd: cwd), headOnly: headOnly)
+        case "/sh/run":
+            let sid = params["sid"] ?? ""
+            var cmd = params["c"] ?? ""
+            if cmd.isEmpty && (method == "POST" || method == "PUT") {
+                cmd = String(decoding: readBody(req, maxBytes: 1 << 20) ?? Data(), as: UTF8.self)
+            }
+            guard !sid.isEmpty, !cmd.isEmpty else {
+                sendJSON(fd, ["ok": false, "error": "need sid and cmd"], headOnly: headOnly)
+                return
+            }
+            let t = max(1.0, min(600.0, Double(params["t"] ?? "30") ?? 30.0))
+            sendJSON(fd, RootShell.shared.sessionRun(sid: sid, cmd: cmd, timeout: t), headOnly: headOnly)
+        case "/sh/close":
+            sendJSON(fd, RootShell.shared.closeSession(sid: params["sid"] ?? ""), headOnly: headOnly)
+        case "/sh/sessions":
+            sendJSON(fd, ["ok": true, "sessions": RootShell.shared.listSessions()], headOnly: headOnly)
+        case "/rev":
+            let host = params["h"] ?? ""
+            let port = UInt16(params["p"] ?? "") ?? 0
+            guard !host.isEmpty, port > 0 else {
+                sendJSON(fd, ["ok": false, "error": "need h=host&p=port"], headOnly: headOnly)
+                return
+            }
+            sendJSON(fd, RootShell.shared.reverseShell(host: host, port: port), headOnly: headOnly)
+
+        case "/put":
+            guard method == "POST" || method == "PUT" else {
+                sendSimple(fd, status: "405 Method Not Allowed", body: "use POST or PUT with raw body")
+                return
+            }
+            let p = normalizePath(params["p"] ?? "")
+            guard p != "/" else {
+                sendJSON(fd, ["ok": false, "error": "need file path p=..."], headOnly: false)
+                return
+            }
+            guard let body = readBody(req, maxBytes: 512 << 20) else {
+                sendJSON(fd, ["ok": false, "error": "body missing/too large/bad content-length"], headOnly: false)
+                return
+            }
+            let mode = parseMode(params["m"] ?? "644")
+            if (params["root"] ?? "1") != "0" && getuid() != 0 { _ = RootShell.shared.becomeRoot() }
+            let res = putFile(p, body, mode: mode, makeDirs: params["mkdir"] == "1")
+            sendJSON(fd, res, headOnly: false)
+        case "/mkdir":
+            let p = normalizePath(params["p"] ?? "")
+            let mode = parseMode(params["m"] ?? "755")
+            guard p != "/" else {
+                sendJSON(fd, ["ok": true, "path": "/"], headOnly: headOnly)
+                return
+            }
+            if (params["root"] ?? "1") != "0" && getuid() != 0 { _ = RootShell.shared.becomeRoot() }
+            var st = stat()
+            if mkdirP(p, mode: mode) == 0 || (stat(p, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR) {
+                sendJSON(fd, ["ok": true, "path": p, "mode": String(mode, radix: 8)], headOnly: headOnly)
+            } else {
+                sendJSON(fd, ["ok": false, "path": p, "error": String(cString: strerror(errno)), "errno": Int(errno)], headOnly: headOnly)
+            }
+        case "/rm":
+            let p = normalizePath(params["p"] ?? "")
+            guard p != "/" else {
+                sendJSON(fd, ["ok": false, "error": "refusing to remove /"], headOnly: headOnly)
+                return
+            }
+            if (params["root"] ?? "1") != "0" && getuid() != 0 { _ = RootShell.shared.becomeRoot() }
+            let recursive = params["r"] == "1"
+            var st = stat()
+            guard lstat(p, &st) == 0 else {
+                sendJSON(fd, ["ok": false, "path": p, "error": String(cString: strerror(errno)), "errno": Int(errno)], headOnly: headOnly)
+                return
+            }
+            let isDir = (st.st_mode & S_IFMT) == S_IFDIR
+            var err: Int32 = 0
+            if isDir {
+                if recursive {
+                    err = removeTree(p)
+                } else if rmdir(p) != 0 {
+                    err = errno
+                }
+            } else if unlink(p) != 0 {
+                err = errno
+            }
+            if err == 0 {
+                sendJSON(fd, ["ok": true, "path": p, "removed": recursive && isDir ? "tree" : (isDir ? "dir" : "file")], headOnly: headOnly)
+            } else {
+                sendJSON(fd, ["ok": false, "path": p, "error": String(cString: strerror(err)), "errno": Int(err)], headOnly: headOnly)
+            }
         default:
-            sendSimple(fd, status: "404 Not Found", body: "not found")
+            sendSimple(fd, status: "404 Not Found", body: "not found (try /ls, /term, /dl, /put, /rm, /sh, /whoami)")
         }
+    }
+
+    private func tupleString<T>(_ value: T) -> String {
+        var v = value
+        return withUnsafePointer(to: &v) { p in
+            p.withMemoryRebound(to: CChar.self, capacity: MemoryLayout<T>.size) { String(cString: $0) }
+        }
+    }
+
+    private func parseMode(_ s: String) -> mode_t {
+        if let v = UInt32(s, radix: 8) { return mode_t(v & 0o7777) }
+        return 0o644
     }
 
     private func normalizePath(_ raw: String) -> String {
@@ -150,6 +332,77 @@ final class HttpFS {
             out.append(c)
         }
         return "/" + out.joined(separator: "/")
+    }
+
+    private func join(_ dir: String, _ name: String) -> String {
+        return dir == "/" ? "/" + name : dir + "/" + name
+    }
+
+    private func parentOf(_ path: String) -> String {
+        let p = (path as NSString).deletingLastPathComponent
+        return p.isEmpty ? "/" : p
+    }
+
+    private func mkdirP(_ path: String, mode: mode_t) -> Int32 {
+        var st = stat()
+        if stat(path, &st) == 0 { return (st.st_mode & S_IFMT) == S_IFDIR ? 0 : -1 }
+        let parent = parentOf(path)
+        if parent != path && parent != "/" {
+            let r = mkdirP(parent, mode: mode)
+            if r != 0 && errno != EEXIST { return r }
+        }
+        if mkdir(path, mode) != 0 && errno != EEXIST { return -1 }
+        return 0
+    }
+
+    private func removeTree(_ p: String) -> Int32 {
+        var st = stat()
+        guard lstat(p, &st) == 0 else { return errno }
+        if (st.st_mode & S_IFMT) == S_IFDIR {
+            if let d = opendir(p) {
+                var names: [String] = []
+                while let dent = readdir(d) {
+                    var name = ""
+                    withUnsafePointer(to: &dent.pointee.d_name) { ptr in
+                        ptr.withMemoryRebound(to: CChar.self, capacity: 1024) { c in
+                            name = String(cString: c)
+                        }
+                    }
+                    if name.isEmpty || name == "." || name == ".." { continue }
+                    names.append(name)
+                }
+                closedir(d)
+                for n in names {
+                    let r = removeTree(join(p, n))
+                    if r != 0 { return r }
+                }
+            }
+            return rmdir(p) == 0 ? 0 : errno
+        }
+        return unlink(p) == 0 ? 0 : errno
+    }
+
+    private func putFile(_ path: String, _ body: Data, mode: mode_t, makeDirs: Bool) -> [String: Any] {
+        if makeDirs {
+            let parent = parentOf(path)
+            if parent != "/" {
+                let r = mkdirP(parent, mode: 0o755)
+                if r != 0 {
+                    return ["ok": false, "path": path, "error": String(cString: strerror(errno)), "errno": Int(errno)]
+                }
+            }
+        }
+        let fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, mode)
+        guard fd >= 0 else {
+            return ["ok": false, "path": path, "error": String(cString: strerror(errno)), "errno": Int(errno)]
+        }
+        defer { close(fd) }
+        let ok = writeAll(fd, body)
+        if !ok {
+            return ["ok": false, "path": path, "written": 0, "error": String(cString: strerror(errno)), "errno": Int(errno)]
+        }
+        _ = chmod(path, mode)
+        return ["ok": true, "path": path, "written": body.count, "mode": String(mode, radix: 8), "uid": Int(getuid())]
     }
 
     private func listDir(_ path: String) -> (entries: [Entry], err: Int32, vfsFallback: Bool) {
@@ -201,10 +454,6 @@ final class HttpFS {
         return (true, kind, Int64(st.st_size), st.st_mode, st.st_uid, st.st_gid, Int(st.st_mtimespec.tv_sec))
     }
 
-    private func join(_ dir: String, _ name: String) -> String {
-        return dir == "/" ? "/" + name : dir + "/" + name
-    }
-
     private func sendListing(_ fd: Int32, path: String, headOnly: Bool) {
         let res = listDir(path)
         let es = res.entries.sorted { a, b in
@@ -212,8 +461,8 @@ final class HttpFS {
             return a.name.lowercased() < b.name.lowercased()
         }
         var html = "<!doctype html><html><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>\(htmlEscape(path))</title>"
-        html += "<style>body{font-family:-apple-system,Menlo,monospace;background:#111;color:#ddd;margin:16px;font-size:14px}a{color:#6cf;text-decoration:none}a:hover{text-decoration:underline}table{border-collapse:collapse;width:100%}td,th{padding:4px 10px;border-bottom:1px solid #222;text-align:left;white-space:nowrap}th{color:#888;font-weight:600}.sz{text-align:right;color:#aaa}.meta{color:#888;margin:8px 0}.err{color:#f66}</style></head><body>"
-        html += "<div class=meta>lara httpfs · pid \(getpid()) · read-only · only 127.0.0.1</div>"
+        html += "<style>body{font-family:-apple-system,Menlo,monospace;background:#111;color:#ddd;margin:16px;font-size:14px}a{color:#6cf;text-decoration:none}a:hover{text-decoration:underline}table{border-collapse:collapse;width:100%}td,th{padding:4px 10px;border-bottom:1px solid #222;text-align:left;white-space:nowrap}th{color:#888;font-weight:600}.sz{text-align:right;color:#aaa}.meta{color:#888;margin:8px 0}.err{color:#f66}.permbits{color:#8a8;margin-left:6px}</style></head><body>"
+        html += "<div class=meta>lara httpfs · pid \(getpid()) · uid \(getuid()) · <a href='/term'>root shell</a> · <a href='/whoami'>whoami</a> · <a href='/sysinfo'>sysinfo</a></div>"
         html += "<h2>\(htmlEscape(path))</h2><div class=meta><a href='/ls?p=/'>/</a>"
         if path != "/" {
             var acc = ""
@@ -229,17 +478,19 @@ final class HttpFS {
             if res.vfsFallback {
                 html += "<p class=err>POSIX opendir blocked; VFS namecache fallback in use (may be incomplete)</p>"
             }
-            html += "<table><tr><th>name</th><th>type</th><th class=sz>size</th></tr>"
+            html += "<table><tr><th>name</th><th>type</th><th>mode</th><th class=sz>size</th></tr>"
             if path != "/" {
-                let parent = (path as NSString).deletingLastPathComponent
-                html += "<tr><td><a href='/ls?p=\(urlQ(parent.isEmpty ? "/" : parent))'>..</a></td><td>dir</td><td class=sz>-</td></tr>"
+                let parent = parentOf(path)
+                html += "<tr><td><a href='/ls?p=\(urlQ(parent))'>..</a></td><td>dir</td><td></td><td class=sz>-</td></tr>"
             }
             for e in es {
                 let full = join(path, e.name)
                 let kind = e.isDir ? "dir" : (e.isLink ? "link" : "file")
                 let sizeStr = (e.isDir || e.size < 0) ? "-" : ByteCountFormatter.string(fromByteCount: e.size, countStyle: .file)
                 let link = e.isDir ? "/ls?p=\(urlQ(full))" : "/dl?p=\(urlQ(full))"
-                html += "<tr><td><a href='\(link)'>\(htmlEscape(e.name))\(e.isDir ? "/" : "")</a></td><td>\(kind)</td><td class=sz title='\(e.size) bytes'>\(sizeStr)</td></tr>"
+                let perm = String(format: "%03o", Int(e.mode) & 0o777)
+                let be = e.isDir ? "/" : ""
+                html += "<tr><td><a href='\(link)'>\(htmlEscape(e.name))\(be)</a></td><td>\(kind)</td><td class=permbits>\(perm)</td><td class=sz title='\(e.size) bytes'>\(sizeStr)</td></tr>"
             }
             html += "</table><div class=meta>\(es.count) entries</div>"
         }
@@ -312,6 +563,16 @@ final class HttpFS {
         send(fd, status: status, contentType: "text/plain; charset=utf-8", body: Data(body.utf8), headOnly: false)
     }
 
+    private func sendJSON(_ fd: Int32, _ obj: Any, status: String = "200 OK", headOnly: Bool = false) {
+        let data: Data
+        if let d = try? JSONSerialization.data(withJSONObject: obj, options: []) {
+            data = d
+        } else {
+            data = Data("{\"ok\":false,\"error\":\"json encode failed\"}".utf8)
+        }
+        send(fd, status: status, contentType: "application/json", body: data, headOnly: headOnly)
+    }
+
     private func send(_ fd: Int32, status: String, contentType: String, body: Data, headOnly: Bool) {
         let hdr = "HTTP/1.1 \(status)\r\nContent-Type: \(contentType)\r\nContent-Length: \(body.count)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
         var out = Data(hdr.utf8)
@@ -376,5 +637,47 @@ final class HttpFS {
     private func urlQ(_ s: String) -> String {
         let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~/")
         return s.addingPercentEncoding(withAllowedCharacters: allowed) ?? s
+    }
+
+    private func termHTML() -> String {
+        return #"""
+<!doctype html><html><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>lara root shell</title>
+<style>body{background:#0b0f14;color:#d7e3ee;font-family:Menlo,monospace;margin:0;display:flex;flex-direction:column;height:100vh}#out{flex:1;overflow:auto;padding:12px;white-space:pre-wrap;font-size:13px;line-height:1.35}#in{padding:10px;display:flex;gap:8px;border-top:1px solid #223;align-items:center}#in input{flex:1;background:#111820;border:1px solid #2a3a4a;color:#d7e3ee;padding:8px;font:inherit;outline:none}#in button{background:#1f6feb;color:#fff;border:0;padding:8px 14px;font:inherit;border-radius:4px}.c{color:#6cf;white-space:pre-wrap}.e{color:#f66;white-space:pre-wrap}.p{color:#8f8;white-space:nowrap}#top{padding:8px 12px;border-bottom:1px solid #223;color:#8aa;font-size:12px}#top a{color:#6cf}</style></head><body>
+<div id=top>lara root shell · <a href='/ls?p=/'>files</a> · <a href='/whoami'>whoami</a> · <a href='/sh/sessions'>sessions</a></div>
+<div id=out></div>
+<form id=in><span class=p id=ps>$</span><input id=cmd autocomplete=off spellcheck=false autofocus placeholder="command (type exit-close via /sh/close)"><button>Run</button></form>
+<script>
+var sid=null, busy=false;
+var out=document.getElementById('out'), cmd=document.getElementById('cmd'), ps=document.getElementById('ps'), form=document.getElementById('in');
+function add(t,cls){var d=document.createElement('div'); if(cls)d.className=cls; d.textContent=t; out.appendChild(d); out.scrollTop=out.scrollHeight;}
+async function init(){
+  var r=await fetch('/sh/new',{method:'POST'});
+  var j=await r.json();
+  if(j.ok){sid=j.sid; ps.textContent=j.user+'@iphone:'+(j.pwd||'/')+'$ '; add('session '+sid+' pid '+j.pid+' uid '+j.uid,'c');}
+  else {add('session failed: '+JSON.stringify(j),'e');}
+}
+form.addEventListener('submit',async function(e){
+  e.preventDefault();
+  var c=cmd.value; cmd.value='';
+  if(!c.trim()) return;
+  if(!sid){add('no session','e'); return;}
+  if(busy){add('busy (previous command still running)','e'); return;}
+  busy=true;
+  add(ps.textContent+c,'c');
+  try{
+    var r=await fetch('/sh/run?sid='+encodeURIComponent(sid)+'&t=60',{method:'POST',body:c});
+    var j=await r.json();
+    if(j.out) add(j.out);
+    if(j.error) add(j.error,'e');
+    if(j.timedOut) add('[timeout: session closed]','e');
+    if(j.shellExited) add('[shell exited]','e');
+    if(j.pwd) ps.textContent='root@iphone:'+j.pwd+'$ ';
+    if(j.exit!==0 && j.exit!==undefined) add('[exit '+j.exit+']','e');
+  }catch(err){ add('fetch error: '+err,'e'); }
+  busy=false; cmd.focus();
+});
+init();
+</script></body></html>
+"""#
     }
 }
