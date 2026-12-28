@@ -142,11 +142,11 @@ final class RootShell {
 
     private func setCloexec(_ fd: Int32) {
         let fl = fcntl(fd, F_GETFD)
-        if fl >= 0 { fcntl(fd, F_SETFD, fl | FD_CLOEXEC) }
+        if fl >= 0 { _ = fcntl(fd, F_SETFD, fl | FD_CLOEXEC) }
     }
 
     private func spawnProcess(path: String, args: [String], env: [String], stdinFd: Int32, stdoutFd: Int32, stderrFd: Int32, cwd: String?) -> pid_t {
-        var fa = posix_spawn_file_actions_t()
+        var fa: posix_spawn_file_actions_t?
         posix_spawn_file_actions_init(&fa)
         defer { posix_spawn_file_actions_destroy(&fa) }
         posix_spawn_file_actions_adddup2(&fa, stdinFd, 0)
@@ -155,7 +155,7 @@ final class RootShell {
         if let c = cwd, !c.isEmpty {
             c.withCString { posix_spawn_file_actions_addchdir_np(&fa, $0) }
         }
-        var attr = posix_spawnattr_t()
+        var attr: posix_spawnattr_t?
         posix_spawnattr_init(&attr)
         defer { posix_spawnattr_destroy(&attr) }
         posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETPGROUP))
@@ -213,7 +213,7 @@ final class RootShell {
             return ["ok": false, "error": "posix_spawn failed rc=\(pid) errno=\(errno) \(String(cString: strerror(errno)))"]
         }
         let fl = fcntl(outPipe[0], F_GETFL)
-        fcntl(outPipe[0], F_SETFL, fl | O_NONBLOCK)
+        _ = fcntl(outPipe[0], F_SETFL, fl | O_NONBLOCK)
         var outData = Data()
         let cap = 4 * 1024 * 1024
         let deadline = Date().addingTimeInterval(timeout)
@@ -289,7 +289,7 @@ final class RootShell {
             return ["ok": false, "error": "spawn failed rc=\(pid)"]
         }
         let fl = fcntl(outPipe[0], F_GETFL)
-        fcntl(outPipe[0], F_SETFL, fl | O_NONBLOCK)
+        _ = fcntl(outPipe[0], F_SETFL, fl | O_NONBLOCK)
         let sid = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(10)).lowercased()
         let s = Session(id: sid, pid: pid, stdinFd: inPipe[1], outFd: outPipe[0])
         lock.lock()
