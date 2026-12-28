@@ -299,6 +299,9 @@ class Logger: ObservableObject {
         logfileurl = url
         
         if FileManager.default.fileExists(atPath: url.path) {
+            let prev = docs.appendingPathComponent("lara.prev.log")
+            try? FileManager.default.removeItem(at: prev)
+            try? FileManager.default.copyItem(at: url, to: prev)
             try? FileManager.default.removeItem(at: url)
         }
         

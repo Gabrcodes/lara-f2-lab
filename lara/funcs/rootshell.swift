@@ -13,6 +13,10 @@ final class RootShell {
     private var savedWords: [(offset: UInt64, value: UInt32)] = []
     private(set) var lastRootError = ""
     private(set) var originalUid: uid_t = 0
+    private var diagUcred: UInt64 = 0
+    private var diagBase: UInt64 = 0
+    private var diagNg: Int = 0
+    private var diagHeadHex = ""
 
     private final class Session {
         let id: String
@@ -38,63 +42,105 @@ final class RootShell {
         ds_kwrite32(addr, val)
     }
 
+    private func hexHead(_ buf: [UInt8], _ n: Int) -> String {
+        return buf.prefix(n).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func loadUcredForDiag() -> (ucred: UInt64, buf: [UInt8], base: Int, ng: Int) {
+        guard ds_is_ready() else { return (0, [], -1, 0) }
+        let ucred = sbx_ours_ucred()
+        guard ucred != 0 else { return (0, [], -1, 0) }
+        var buf = [UInt8](repeating: 0, count: 0x100)
+        buf.withUnsafeMutableBytes { raw in
+            ds_kread(ucred, raw.baseAddress, 0x100)
+        }
+        let uid = getuid()
+        var base = -1
+        var off = 0
+        while off + 16 <= 0x70 {
+            let a = u32(buf, off), b = u32(buf, off + 4), c = u32(buf, off + 8)
+            let ng = Int(buf[off + 12]) | (Int(buf[off + 13]) << 8)
+            if a == uid && b == uid && c == uid && ng >= 1 && ng <= 32 {
+                if base < 0 || off == 0x20 { base = off }
+                if off == 0x20 { break }
+            }
+            off += 4
+        }
+        let ng = base >= 0 ? (Int(buf[base + 12]) | (Int(buf[base + 13]) << 8)) : 0
+        return (ucred, buf, base, ng)
+    }
+
     @discardableResult
     func becomeRoot() -> Bool {
         lock.lock()
         defer { lock.unlock() }
         if getuid() == 0 && rootApplied { return true }
         guard ds_is_ready() else { lastRootError = "kernel rw not ready"; return false }
-        let proc = ds_get_our_proc()
-        guard proc != 0 else { lastRootError = "our proc is 0"; return false }
-        let ucred = sbx_ucredbyproc(proc)
-        guard ucred != 0 else { lastRootError = "ucred not found"; return false }
-        var buf = [UInt8](repeating: 0, count: 0x100)
-        buf.withUnsafeMutableBytes { raw in
-            ds_kread(ucred, raw.baseAddress, 0x100)
-        }
-        let uid = getuid()
-        var base: Int = -1
-        var off = 0
-        while off + 16 <= 0x70 {
-            let a = u32(buf, off), b = u32(buf, off + 4), c = u32(buf, off + 8)
-            let ng = Int(buf[off + 12]) | (Int(buf[off + 13]) << 8)
-            if a == uid && b == uid && c == uid && ng >= 1 && ng <= 32 {
-                base = off
-                break
-            }
-            off += 4
-        }
-        guard base >= 0 else {
-            let hex = buf.prefix(0x50).map { String(format: "%02x", $0) }.joined()
-            lastRootError = "posix_cred pattern not found uid=\(uid) head=\(hex)"
+        let r = loadUcredForDiag()
+        diagUcred = r.ucred
+        diagHeadHex = r.buf.isEmpty ? "" : hexHead(r.buf, 0xA0)
+        diagBase = r.base >= 0 ? UInt64(r.base) : 0
+        diagNg = r.ng
+        guard r.ucred != 0 else {
+            lastRootError = "sbx_ours_ucred returned 0"
+            NSLog("[lara] (root) ucred=0 err=%@", lastRootError as NSString)
             return false
         }
-        let rgid = u32(buf, base + 80)
-        let sgid = u32(buf, base + 84)
-        originalUid = uid
-        credUcred = ucred
-        credBase = UInt64(base)
-        var words: [(offset: UInt64, value: UInt32)] = []
-        let baseAddr = ucred + UInt64(base)
-        for o in [UInt64(0), 4, 8, 16, 80, 84] {
-            let cur = u32(buf, base + Int(o))
-            words.append((offset: o, value: cur))
+        guard r.base >= 0 else {
+            lastRootError = "posix_cred pattern not found uid=\(getuid()) head=\(diagHeadHex.prefix(64))"
+            NSLog("[lara] (root) ucred=0x%llx base not found head=%@", r.ucred, String(diagHeadHex.prefix(64)) as NSString)
+            return false
         }
-        savedWords = words
+        let uid = getuid()
+        let base = r.base
+        originalUid = uid
+        credUcred = r.ucred
+        credBase = UInt64(base)
+        let baseAddr = r.ucred + UInt64(base)
+        savedWords = [(0, u32(r.buf, base)), (4, u32(r.buf, base + 4)), (8, u32(r.buf, base + 8))]
         writeU32(baseAddr + 0, 0)
         writeU32(baseAddr + 4, 0)
         writeU32(baseAddr + 8, 0)
-        let ngroups = Int(buf[base + 12]) | (Int(buf[base + 13]) << 8)
-        if ngroups < 1 { writeU32(baseAddr + 16, 0) } else { writeU32(baseAddr + 16, 0) }
-        writeU32(baseAddr + 80, 0)
-        writeU32(baseAddr + 84, 0)
-        rootApplied = true
-        if getuid() != 0 {
-            lastRootError = "write applied but getuid() still \(getuid()) (base 0x\(String(base, radix: 16)) rgid=\(rgid) sgid=\(sgid))"
+        let rb0 = ds_kread32(baseAddr)
+        let rb4 = ds_kread32(baseAddr + 4)
+        let rb8 = ds_kread32(baseAddr + 8)
+        let nowUid = getuid()
+        NSLog("[lara] (root) ucred=0x%llx base=0x%llx ng=%d uid=%u->%u rb=%u,%u,%u",
+              r.ucred, UInt64(base), Int32(r.ng), UInt32(uid), UInt32(nowUid), rb0, rb4, rb8)
+        if nowUid != 0 || rb0 != 0 || rb4 != 0 || rb8 != 0 {
+            lastRootError = "uid write failed: getuid=\(nowUid) rb=\(rb0),\(rb4),\(rb8) base=0x\(String(base, radix: 16))"
+            for w in savedWords { writeU32(baseAddr + w.offset, w.value) }
             return false
         }
+        rootApplied = true
         lastRootError = ""
         return true
+    }
+
+    func rootDiag() -> [String: Any] {
+        lock.lock()
+        defer { lock.unlock() }
+        var page: UInt64 = 0
+        var alias: UInt64 = 0
+        var sock: UInt64 = 0
+        ds_sock_diag(&page, &alias, &sock)
+        let r = loadUcredForDiag()
+        if r.ucred != 0 {
+            diagUcred = r.ucred
+            diagHeadHex = hexHead(r.buf, 0xA0)
+            diagBase = r.base >= 0 ? UInt64(r.base) : 0
+            diagNg = r.ng
+        }
+        var info = credInfo()
+        info["proc"] = String(format: "0x%llx", ds_get_our_proc())
+        info["ucred"] = diagUcred != 0 ? String(format: "0x%llx", diagUcred) : ""
+        info["ucredBase"] = diagBase != 0 ? String(format: "0x%llx", diagBase) : ""
+        info["ucredNg"] = diagNg
+        info["ucredHead"] = diagHeadHex
+        info["sockPage"] = String(format: "0x%llx", page)
+        info["sockAlias"] = String(format: "0x%llx", alias)
+        info["sockSocket"] = String(format: "0x%llx", sock)
+        return info
     }
 
     @discardableResult

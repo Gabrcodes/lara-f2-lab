@@ -169,12 +169,14 @@ final class HttpFS {
         case "/term":
             send(fd, status: "200 OK", contentType: "text/html; charset=utf-8", body: Data(termHTML().utf8), headOnly: headOnly)
 
-        case "/whoami":
-            sendJSON(fd, RootShell.shared.credInfo(), headOnly: headOnly)
+        case "/whoami", "/api/cred":
+            sendJSON(fd, RootShell.shared.rootDiag(), headOnly: headOnly)
         case "/root":
-            let on = (params["on"] ?? "1") != "0"
-            if on { _ = RootShell.shared.becomeRoot() } else { _ = RootShell.shared.unroot() }
-            sendJSON(fd, RootShell.shared.credInfo(), headOnly: headOnly)
+            if params["apply"] == "1" {
+                let on = (params["on"] ?? "1") != "0"
+                if on { _ = RootShell.shared.becomeRoot() } else { _ = RootShell.shared.unroot() }
+            }
+            sendJSON(fd, RootShell.shared.rootDiag(), headOnly: headOnly)
         case "/sysinfo":
             var uts = utsname()
             uname(&uts)

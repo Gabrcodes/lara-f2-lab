@@ -255,9 +255,8 @@ final class laramgr: ObservableObject {
             guard let self else { return }
             if !kaenabled { toggleka() }
             let startServer = {
-                let rr = RootShell.shared.becomeRoot()
                 let ok = HttpFS.shared.start()
-                self.logmsg("(fs) http file server 127.0.0.1:8888 start=\(ok) ka=\(kaenabled) root=\(rr) uid=\(getuid()) \(RootShell.shared.lastRootError)")
+                self.logmsg("(fs) http file server 127.0.0.1:8888 start=\(ok) ka=\(kaenabled) root=off uid=\(getuid())")
             }
             if self.sbxready && self.vfsready {
                 startServer()
