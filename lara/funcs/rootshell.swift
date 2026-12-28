@@ -145,16 +145,17 @@ final class RootShell {
         if fl >= 0 { _ = fcntl(fd, F_SETFD, fl | FD_CLOEXEC) }
     }
 
-    private func spawnProcess(path: String, args: [String], env: [String], stdinFd: Int32, stdoutFd: Int32, stderrFd: Int32, cwd: String?) -> pid_t {
+    private func shellQuote(_ s: String) -> String {
+        return "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    private func spawnProcess(path: String, args: [String], env: [String], stdinFd: Int32, stdoutFd: Int32, stderrFd: Int32) -> pid_t {
         var fa: posix_spawn_file_actions_t?
         posix_spawn_file_actions_init(&fa)
         defer { posix_spawn_file_actions_destroy(&fa) }
         posix_spawn_file_actions_adddup2(&fa, stdinFd, 0)
         posix_spawn_file_actions_adddup2(&fa, stdoutFd, 1)
         posix_spawn_file_actions_adddup2(&fa, stderrFd, 2)
-        if let c = cwd, !c.isEmpty {
-            c.withCString { posix_spawn_file_actions_addchdir_np(&fa, $0) }
-        }
         var attr: posix_spawnattr_t?
         posix_spawnattr_init(&attr)
         defer { posix_spawnattr_destroy(&attr) }
@@ -205,7 +206,8 @@ final class RootShell {
         setCloexec(outPipe[1])
         let devnull = open("/dev/null", O_RDONLY | O_CLOEXEC)
         let start = Date()
-        let pid = spawnProcess(path: "/bin/sh", args: ["/bin/sh", "-c", cmd], env: defaultEnv(), stdinFd: devnull, stdoutFd: outPipe[1], stderrFd: outPipe[1], cwd: cwd)
+        let script = "cd \(shellQuote(cwd ?? "/")) 2>/dev/null || exit 126\n" + cmd
+        let pid = spawnProcess(path: "/bin/sh", args: ["/bin/sh", "-c", script], env: defaultEnv(), stdinFd: devnull, stdoutFd: outPipe[1], stderrFd: outPipe[1])
         if devnull >= 0 { close(devnull) }
         close(outPipe[1])
         guard pid > 0 else {
@@ -281,7 +283,7 @@ final class RootShell {
         }
         setCloexec(inPipe[0]); setCloexec(inPipe[1])
         setCloexec(outPipe[0]); setCloexec(outPipe[1])
-        let pid = spawnProcess(path: "/bin/sh", args: ["/bin/sh"], env: defaultEnv(), stdinFd: inPipe[0], stdoutFd: outPipe[1], stderrFd: outPipe[1], cwd: cwd)
+        let pid = spawnProcess(path: "/bin/sh", args: ["/bin/sh"], env: defaultEnv(), stdinFd: inPipe[0], stdoutFd: outPipe[1], stderrFd: outPipe[1])
         close(inPipe[0])
         close(outPipe[1])
         guard pid > 0 else {
@@ -290,6 +292,9 @@ final class RootShell {
         }
         let fl = fcntl(outPipe[0], F_GETFL)
         _ = fcntl(outPipe[0], F_SETFL, fl | O_NONBLOCK)
+        if let c = cwd, !c.isEmpty, c != "/" {
+            _ = writeAllFd(inPipe[1], Data("cd \(shellQuote(c)) 2>/dev/null\n".utf8))
+        }
         let sid = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(10)).lowercased()
         let s = Session(id: sid, pid: pid, stdinFd: inPipe[1], outFd: outPipe[0])
         lock.lock()
@@ -432,7 +437,7 @@ final class RootShell {
             close(fd)
             return ["ok": false, "error": "connect failed: \(String(cString: strerror(e)))", "errno": Int(e)]
         }
-        let pid = spawnProcess(path: "/bin/sh", args: ["/bin/sh", "-i"], env: defaultEnv(), stdinFd: fd, stdoutFd: fd, stderrFd: fd, cwd: "/")
+        let pid = spawnProcess(path: "/bin/sh", args: ["/bin/sh", "-i"], env: defaultEnv(), stdinFd: fd, stdoutFd: fd, stderrFd: fd)
         close(fd)
         guard pid > 0 else {
             return ["ok": false, "error": "spawn failed rc=\(pid)"]
