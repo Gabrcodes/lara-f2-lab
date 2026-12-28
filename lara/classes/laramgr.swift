@@ -251,6 +251,30 @@ final class laramgr: ObservableObject {
             logmsg("(lab) skipped on \(machine) / \(build)")
             return
         }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            if !kaenabled { toggleka() }
+            let startServer = {
+                let ok = HttpFS.shared.start()
+                self.logmsg("(fs) http file server 127.0.0.1:8888 start=\(ok) ka=\(kaenabled)")
+            }
+            if self.sbxready && self.vfsready {
+                startServer()
+            } else {
+                self.vfsinit { _ in
+                    self.sbxescape { _ in
+                        startServer()
+                    }
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 10) {
+                    startServer()
+                }
+            }
+        }
+    }
+
+    func runUATLabNow() {
+        guard dsready else { return }
         guard let docs = NSSearchPathForDirectoriesInDomains(.documentDirectory, .userDomainMask, true).first else { return }
         let slide = kernslide
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
